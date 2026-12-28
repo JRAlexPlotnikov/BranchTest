@@ -235,5 +235,5 @@ jobs:
               --head "$BACKPORT_BRANCH" \
               --title "$backport_title" \
               --body "$backport_body"
-            gh pr merge "$BACKPORT_BRANCH" --auto --squash
+            gh pr merge "$BACKPORT_BRANCH" --squash
           fi
