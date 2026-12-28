@@ -84,34 +84,24 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ "$TARGET_BRANCH" == release-* ]]; then
-            target_prefix="hotfix-to-release"
-          elif [[ "$TARGET_BRANCH" == "develop" ]]; then
-            target_prefix="hotfix-to-develop"
+          backport_branch=""
+          if [[ "$BASE_BRANCH" == "main" ]]; then
+            if [[ "$TARGET_BRANCH" == release-* ]]; then
+              target_prefix="hotfix-to-release"
+            elif [[ "$TARGET_BRANCH" == "develop" ]]; then
+              target_prefix="hotfix-to-develop"
+            fi
+
+            if [[ -n "${target_prefix:-}" ]]; then
+              hotfix_name="${SOURCE_HEAD_BRANCH#*/}"
+              backport_branch="$target_prefix/$hotfix_name"
+            fi
+          elif [[ "$BASE_BRANCH" == release-* && "$TARGET_BRANCH" == "develop" ]]; then
+            release_name="${SOURCE_HEAD_BRANCH#*/}"
+            backport_branch="release-to-develop/$release_name"
           fi
 
-          backport_name=""
-          case "$SOURCE_HEAD_BRANCH" in
-            hotfix/*)
-              if [[ -n "${target_prefix:-}" ]]; then
-                backport_name="$target_prefix/${SOURCE_HEAD_BRANCH#hotfix/}"
-              fi
-              ;;
-            release/*)
-              if [[ "$TARGET_BRANCH" == "develop" ]]; then
-                backport_name="release-to-develop/${SOURCE_HEAD_BRANCH#release/}"
-              fi
-              ;;
-            hotfix-to-release/*|hotfix-to-develop/*)
-              if [[ -n "${target_prefix:-}" ]]; then
-                backport_name="$target_prefix/${SOURCE_HEAD_BRANCH#*/}"
-              fi
-              ;;
-          esac
-
-          if [[ -n "$backport_name" ]]; then
-            backport_branch="$backport_name"
-          else
+          if [[ -z "$backport_branch" ]]; then
             target_slug="${TARGET_BRANCH//\//-}"
             if [[ "$BASE_BRANCH" == "main" ]]; then
               backport_branch="backport/main-pr-${PR_NUMBER}-to-${target_slug}"
