@@ -14,11 +14,12 @@ permissions:
 
 jobs:
   prepare:
-    if: github.event.pull_request.merged == true
+    if: >-
+      github.event.pull_request.merged == true &&
+      !(github.event.pull_request.base.ref != 'main' && endsWith(github.event.pull_request.title, '[backport]'))
     runs-on: ubuntu-latest
     outputs:
       targets: ${{ steps.targets.outputs.targets }}
-      skip: ${{ steps.targets.outputs.skip }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -29,18 +30,10 @@ jobs:
         env:
           ACTIVE_RELEASE_BRANCH: ${{ vars.ACTIVE_RELEASE_BRANCH }}
           BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
-          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
           set -euo pipefail
 
           targets='["develop"]'
-          if [[ "$BASE_BRANCH" == release-* && ( "$HEAD_BRANCH" == hotfix-to-release/* || "$HEAD_BRANCH" == backport/main-pr-* ) ]]; then
-            echo "::notice::This is an automated main-to-release backport; the parallel main-to-develop PR already covers develop."
-            echo "targets=$targets" >> "$GITHUB_OUTPUT"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
           if [[ "$BASE_BRANCH" == "main" ]]; then
             if [[ -n "$ACTIVE_RELEASE_BRANCH" && "${ACTIVE_RELEASE_BRANCH,,}" != "null" ]]; then
               if [[ "$ACTIVE_RELEASE_BRANCH" != release-* ]]; then
@@ -65,11 +58,9 @@ jobs:
           fi
 
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
-          echo "skip=false" >> "$GITHUB_OUTPUT"
 
   backport:
     needs: prepare
-    if: needs.prepare.outputs.skip != 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
