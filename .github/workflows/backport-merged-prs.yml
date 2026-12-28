@@ -1,0 +1,248 @@
+name: Backport merged PRs
+
+on:
+  pull_request:
+    types:
+      - closed
+    branches:
+      - main
+      - 'release-*'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  prepare:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.targets.outputs.targets }}
+      skip: ${{ steps.targets.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Determine backport targets
+        id: targets
+        env:
+          ACTIVE_RELEASE_BRANCH: ${{ vars.ACTIVE_RELEASE_BRANCH }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+
+          targets='["develop"]'
+          if [[ "$BASE_BRANCH" == release-* && ( "$HEAD_BRANCH" == hotfix-to-release/* || "$HEAD_BRANCH" == backport/main-pr-* ) ]]; then
+            echo "::notice::This is an automated main-to-release backport; the parallel main-to-develop PR already covers develop."
+            echo "targets=$targets" >> "$GITHUB_OUTPUT"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$BASE_BRANCH" == "main" ]]; then
+            if [[ -n "$ACTIVE_RELEASE_BRANCH" && "${ACTIVE_RELEASE_BRANCH,,}" != "null" ]]; then
+              if [[ "$ACTIVE_RELEASE_BRANCH" != release-* ]]; then
+                echo "::error::ACTIVE_RELEASE_BRANCH must name a branch starting with 'release-'."
+                exit 1
+              fi
+
+              if [[ "$ACTIVE_RELEASE_BRANCH" == "main" || "$ACTIVE_RELEASE_BRANCH" == "develop" ]]; then
+                echo "::error::ACTIVE_RELEASE_BRANCH must name a release branch, not main or develop."
+                exit 1
+              fi
+
+              if ! git ls-remote --exit-code origin "refs/heads/$ACTIVE_RELEASE_BRANCH" >/dev/null; then
+                echo "::error::ACTIVE_RELEASE_BRANCH '$ACTIVE_RELEASE_BRANCH' does not exist on origin."
+                exit 1
+              fi
+
+              targets=$(jq -cn --arg release "$ACTIVE_RELEASE_BRANCH" '["develop", $release] | unique')
+            else
+              echo "::warning::ACTIVE_RELEASE_BRANCH is empty or null; this PR will only be backported to develop."
+            fi
+          fi
+
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+  backport:
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.prepare.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.target }}
+          fetch-depth: 0
+          token: ${{ secrets.BACKPORT_TOKEN || github.token }}
+
+      - name: Check for an existing backport PR
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.BACKPORT_TOKEN || github.token }}
+          TARGET_BRANCH: ${{ matrix.target }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          SOURCE_HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$TARGET_BRANCH" == release-* ]]; then
+            target_prefix="hotfix-to-release"
+          elif [[ "$TARGET_BRANCH" == "develop" ]]; then
+            target_prefix="hotfix-to-develop"
+          fi
+
+          backport_name=""
+          case "$SOURCE_HEAD_BRANCH" in
+            hotfix/*)
+              if [[ -n "${target_prefix:-}" ]]; then
+                backport_name="$target_prefix/${SOURCE_HEAD_BRANCH#hotfix/}"
+              fi
+              ;;
+            release/*)
+              if [[ "$TARGET_BRANCH" == "develop" ]]; then
+                backport_name="release-to-develop/${SOURCE_HEAD_BRANCH#release/}"
+              fi
+              ;;
+            hotfix-to-release/*|hotfix-to-develop/*)
+              if [[ -n "${target_prefix:-}" ]]; then
+                backport_name="$target_prefix/${SOURCE_HEAD_BRANCH#*/}"
+              fi
+              ;;
+          esac
+
+          if [[ -n "$backport_name" ]]; then
+            backport_branch="$backport_name"
+          else
+            target_slug="${TARGET_BRANCH//\//-}"
+            if [[ "$BASE_BRANCH" == "main" ]]; then
+              backport_branch="backport/main-pr-${PR_NUMBER}-to-${target_slug}"
+            else
+              backport_branch="backport/release-pr-${PR_NUMBER}-to-${target_slug}"
+            fi
+          fi
+
+          existing_pr=$(gh pr list --state all --base "$TARGET_BRANCH" --head "$backport_branch" --json number --jq '.[0].number // empty')
+          if [[ -n "$existing_pr" ]]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Backport PR #$existing_pr already exists or was already merged."
+          else
+            if git ls-remote --exit-code origin "refs/heads/$backport_branch" >/dev/null 2>&1; then
+              echo "::error::Branch '$backport_branch' already exists, but no matching backport PR was found."
+              exit 1
+            fi
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "branch=$backport_branch" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cherry-pick source PR commits
+        id: cherry-pick
+        if: steps.existing.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.BACKPORT_TOKEN || github.token }}
+          TARGET_BRANCH: ${{ matrix.target }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BACKPORT_BRANCH: ${{ steps.existing.outputs.branch }}
+        run: |
+          set -euo pipefail
+
+          git fetch origin "refs/pull/$PR_NUMBER/head"
+          mapfile -t commits < <(gh api --paginate --jq '.[].sha' "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/commits")
+          if [[ ${#commits[@]} -eq 0 ]]; then
+            echo "::error::No commits were returned for source PR #$PR_NUMBER."
+            exit 1
+          fi
+          source_head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BACKPORT_BRANCH" "origin/$TARGET_BRANCH"
+
+          for commit in "${commits[@]}"; do
+            parents=$(git rev-list --parents -n 1 "$commit" | awk '{print NF - 1}')
+            if [[ "$parents" -gt 1 ]]; then
+              if ! git cherry-pick -m 1 "$commit"; then
+                if [[ -f "$(git rev-parse --git-path CHERRY_PICK_HEAD)" ]] && [[ -z "$(git diff --name-only --diff-filter=U)" ]] && git diff --quiet && git diff --cached --quiet; then
+                  git cherry-pick --skip
+                else
+                  echo "::warning::Could not cherry-pick commit $commit onto '$TARGET_BRANCH'; opening a Draft PR from the source PR head for manual resolution."
+                  git cherry-pick --abort
+                  git switch -C "$BACKPORT_BRANCH" "$source_head"
+                  echo "manual=true" >> "$GITHUB_OUTPUT"
+                  echo "changed=true" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+              fi
+            else
+              if ! git cherry-pick "$commit"; then
+                if [[ -f "$(git rev-parse --git-path CHERRY_PICK_HEAD)" ]] && [[ -z "$(git diff --name-only --diff-filter=U)" ]] && git diff --quiet && git diff --cached --quiet; then
+                  git cherry-pick --skip
+                else
+                  echo "::warning::Could not cherry-pick commit $commit onto '$TARGET_BRANCH'; opening a Draft PR from the source PR head for manual resolution."
+                  git cherry-pick --abort
+                  git switch -C "$BACKPORT_BRANCH" "$source_head"
+                  echo "manual=true" >> "$GITHUB_OUTPUT"
+                  echo "changed=true" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+              fi
+            fi
+          done
+
+          if [[ -z "$(git rev-list "origin/$TARGET_BRANCH..HEAD")" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "manual=false" >> "$GITHUB_OUTPUT"
+            echo "All source PR changes are already present in '$TARGET_BRANCH'; no backport PR is needed."
+            exit 0
+          fi
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "manual=false" >> "$GITHUB_OUTPUT"
+
+      - name: Push backport branch
+        if: steps.existing.outputs.exists != 'true' && steps.cherry-pick.outputs.changed == 'true'
+        env:
+          BACKPORT_BRANCH: ${{ steps.existing.outputs.branch }}
+        run: git push origin "$BACKPORT_BRANCH"
+
+      - name: Create backport PR
+        if: steps.existing.outputs.exists != 'true' && steps.cherry-pick.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.BACKPORT_TOKEN || github.token }}
+          BACKPORT_BRANCH: ${{ steps.existing.outputs.branch }}
+          TARGET_BRANCH: ${{ matrix.target }}
+          SOURCE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SOURCE_URL: ${{ github.event.pull_request.html_url }}
+          MANUAL_RESOLUTION: ${{ steps.cherry-pick.outputs.manual }}
+        run: |
+          set -euo pipefail
+
+          source_title=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.title')
+          source_body=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.body // ""')
+          backport_title="$source_title [backport]"
+
+          if [[ "$MANUAL_RESOLUTION" == "true" ]]; then
+            backport_body=$(printf '%s\n\n---\nBackport of [%s PR #%s](%s) to `%s`.\n\nCherry-picking caused a conflict. This Draft PR uses the source PR branch as a fallback.\n\n**Please review the entire diff carefully:** it may contain changes already present in the target branch or other source-branch differences. Resolve the backport manually before marking this PR ready.' "$source_body" "$SOURCE_BRANCH" "$PR_NUMBER" "$SOURCE_URL" "$TARGET_BRANCH")
+            gh pr create \
+              --draft \
+              --base "$TARGET_BRANCH" \
+              --head "$BACKPORT_BRANCH" \
+              --title "$backport_title" \
+              --body "$backport_body"
+          else
+            backport_body=$(printf '%s\n\n---\nBackport of [%s PR #%s](%s) to `%s`.' "$source_body" "$SOURCE_BRANCH" "$PR_NUMBER" "$SOURCE_URL" "$TARGET_BRANCH")
+            gh pr create \
+              --base "$TARGET_BRANCH" \
+              --head "$BACKPORT_BRANCH" \
+              --title "$backport_title" \
+              --body "$backport_body"
+            gh pr merge "$BACKPORT_BRANCH" --auto --squash
+          fi
